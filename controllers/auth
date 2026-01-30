@@ -1,0 +1,132 @@
+const User = require('../models/User');
+const Subscription = require('../models/Subscription');
+const bcrypt = require('bcrypt');
+
+// 1. INITIALIZE AFRICA'S TALKING
+const AfricasTalking = require('africastalking')({
+    apiKey: process.env.AT_API_KEY || 'atsk_5525d82fbe4664b26babbeca26567ad26e88617fddec5912832433dc33da4e42b1d8d822', 
+    username: process.env.AT_USERNAME || 'ongaga' 
+});
+
+const sms = AfricasTalking.SMS;
+
+// Memory storage for OTPs (stays in memory for speed)
+exports.tempOtps = {};
+
+// Check Balance on Startup
+AfricasTalking.APPLICATION.fetchApplicationData()
+    .then(data => console.log(`💰 AT Balance: ${data.UserData.balance}`))
+    .catch(err => console.log("Balance Check Failed:", err.message));
+
+/**
+ * 1. Check if user exists (SQLite version)
+ */
+exports.checkUser = async (req, res) => {
+    try {
+        const { phone } = req.params;
+        const user = await User.findByPk(phone);
+        res.json({ exists: !!user });
+    } catch (error) {
+        res.status(500).json({ error: "Database error" });
+    }
+};
+
+/**
+ * 2. Request OTP (Real SMS)
+ */
+exports.requestOtp = async (req, res) => {
+    const { phone } = req.body;
+    const otp = Math.floor(1000 + Math.random() * 9000).toString();
+    
+    let formattedPhone = phone.trim();
+    if (!formattedPhone.startsWith('+')) {
+        formattedPhone = `+254${formattedPhone.replace(/^0/, '')}`;
+    }
+
+    try {
+        const result = await sms.send({
+            to: [formattedPhone],
+            message: `Your SHOPPLUS code is: ${otp}. Valid for 2 mins.`
+        });
+
+        console.log(`[SMS] Sent to ${formattedPhone}. Status:`, result.SMSMessageData.Recipients[0].status);
+
+        exports.tempOtps[phone] = {
+            code: otp,
+            expiresAt: Date.now() + (2 * 60 * 1000) 
+        };
+
+        res.json({ success: true, message: "OTP sent" });
+    } catch (error) {
+        console.error("SMS Error:", error);
+        res.status(500).json({ success: false, error: "Failed to send SMS" });
+    }
+};
+
+/**
+ * 3. Verify OTP and Register (SQLite version)
+ */
+exports.register = async (req, res) => {
+    const { phone, pin, shopName, otp } = req.body;
+    const otpData = exports.tempOtps[phone];
+
+    if (!otpData || otpData.code !== otp || Date.now() > otpData.expiresAt) {
+        return res.status(400).json({ success: false, error: "Invalid or expired OTP." });
+    }
+
+    try {
+        const hashedPin = await bcrypt.hash(pin, 10);
+        
+        // 1. Create the user
+        const newUser = await User.create({ 
+            phone, 
+            pin: hashedPin, 
+            shopName,
+            isPremium: true, // ✅ Give premium
+            expiryDate: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000) // 3 days from now
+        });
+
+        // 2. Create subscription record with 3 free days
+        const expiry = new Date();
+        expiry.setDate(expiry.getDate() + 3); // add 3 days
+
+        await Subscription.create({
+            userPhone: phone,
+            status: 'PREMIUM',
+            isPremium: true,
+            expiryDate: expiry,
+            lastAmountPaid: 0,       // free
+            lastTransactionId: null  // no transaction
+        });
+
+        delete exports.tempOtps[phone]; // remove OTP after use
+
+        res.status(201).json({ 
+            success: true, 
+            shopName: newUser.shopName, 
+            message: "Registered successfully! You get 3 days free premium." 
+        });
+    } catch (error) {
+        console.error("Registration Error:", error);
+        res.status(500).json({ success: false, error: "Registration failed." });
+    }
+};
+
+/**
+ * 4. Standard Login (SQLite version)
+ */
+exports.login = async (req, res) => {
+    const { phone, pin } = req.body;
+
+    try {
+        const user = await User.findByPk(phone);
+
+        if (user && await bcrypt.compare(pin, user.pin)) {
+            res.json({ success: true, shopName: user.shopName });
+        } else {
+            res.status(401).json({ success: false, error: "Invalid phone or PIN" });
+        }
+    } catch (error) {
+        res.status(500).json({ success: false, error: "Login error" });
+    }
+};

@@ -1,0 +1,110 @@
+const IntaSend = require('intasend-node');
+const fs = require('fs-extra');
+const path = require('path');
+
+// Initialize IntaSend
+const intasend = new IntaSend(
+    process.env.INTASEND_PUBLISHABLE_KEY,
+    process.env.INTASEND_SECRET_KEY,
+    false // Set to true for Sandbox (Testing), false for Live
+);
+
+/**
+ * 1. TRIGGER STK PUSH
+ */
+exports.initiateSTK = async (req, res) => {
+    try {
+        const { mpesaPhone, amount } = req.body;
+        const userPhone = req.headers['x-user-phone'];
+
+        let collection = intasend.collection();
+        const response = await collection.mpesaStkPush({
+            first_name: 'ShopPlus',
+            last_name: 'Customer',
+            email: 'customer@shopplus.com',
+            amount: amount,
+            phone_number: mpesaPhone,
+            api_ref: userPhone, 
+        });
+
+        res.status(200).json({ success: true, tracking_id: response.id });
+    } catch (err) {
+        console.error("STK Push Error:", err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+};
+
+/**
+ * 2. WEBHOOK HANDLER
+ */
+exports.handleWebhook = async (req, res) => {
+    try {
+        const { state, api_ref, value, invoice_id } = req.body;
+        const amount = value; // IntaSend often uses 'value' for the KES amount
+
+        console.log(`Incoming Webhook: State is ${state} for Ref: ${api_ref}`);
+
+        if (state === 'COMPLETE') {
+            const userPhone = api_ref; 
+            const userFolder = path.join(__dirname, '../data', userPhone);
+            const subFile = path.join(userFolder, 'subscription.json');
+
+            await fs.ensureDir(userFolder);
+
+            // Calculation
+            const daysToAdd = Math.floor(Number(amount) / 20) || 1;
+            let expiry = new Date();
+            expiry.setDate(expiry.getDate() + daysToAdd);
+
+            const subscriptionData = {
+                status: "PREMIUM",
+                isPremium: true,
+                expiryDate: expiry.toISOString(),
+                amountPaid: amount,
+                transactionId: invoice_id
+            };
+
+            await fs.writeJson(subFile, subscriptionData);
+            console.log(`✅ PAYMENT FIXED: Folder ${userPhone} is now PREMIUM.`);
+        } else {
+            console.log(`⏳ Payment is ${state}... Waiting for user to enter PIN.`);
+        }
+
+        res.sendStatus(200);
+    } catch (err) {
+        console.error("❌ Webhook Error:", err.message);
+        res.sendStatus(500);
+    }
+};
+ 
+exports.checkSubscription = async (req, res) => {
+    try {
+        const userPhone = req.headers['x-user-phone'];
+        
+        if (!userPhone) {
+            return res.json({ isPremium: false, message: "No phone provided" });
+        }
+
+        const subFile = path.join(__dirname, '../data', userPhone, 'subscription.json');
+
+        if (!fs.existsSync(subFile)) {
+            return res.json({ isPremium: false, message: "No subscription found" });
+        }
+
+        const subData = await fs.readJson(subFile);
+        const expiryDate = new Date(subData.expiryDate);
+        const now = new Date();
+
+        // Check if date is still valid
+        const isActive = expiryDate > now;
+
+        res.status(200).json({
+            isPremium: isActive,
+            expiryDate: subData.expiryDate,
+            status: isActive ? "PREMIUM" : "EXPIRED"
+        });
+    } catch (err) {
+        console.error("Check Status Error:", err);
+        res.status(500).json({ isPremium: false, error: err.message });
+    }
+};

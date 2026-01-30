@@ -1,0 +1,123 @@
+const fs = require('fs-extra');
+const path = require('path');
+const debtController = require('./debtController');
+
+// --- 1. DYNAMIC PATH HELPER ---
+const getPaths = (phone) => {
+    const userDir = path.join(__dirname, `../data/${phone}`);
+    if (!fs.existsSync(userDir)) fs.ensureDirSync(userDir);
+    return {
+        sales: path.join(userDir, 'sales.json'),
+        stock: path.join(userDir, 'stock.json'),
+        archive: path.join(userDir, 'day_archive.json'),
+        debt: path.join(userDir, 'debt.json') // Add this line
+    };
+};
+
+// --- 2. Handle Sync (Uploads) ---
+const handleSync = async (req, res) => {
+    const batch = req.body.batch;
+    const phone = req.headers['x-user-phone'];
+
+    if (!phone || phone === 'unknown') {
+        return res.status(401).json({ success: false, error: "Identification missing" });
+    }
+
+    const paths = getPaths(phone);
+
+    try {
+        // Ensure files exist for this specific user
+        if (!fs.existsSync(paths.sales)) await fs.writeJson(paths.sales, []);
+        if (!fs.existsSync(paths.stock)) await fs.writeJson(paths.stock, []);
+        if (!fs.existsSync(paths.archive)) await fs.writeJson(paths.archive, []);
+        if (!fs.existsSync(paths.debt)) await fs.writeJson(paths.debt, []);
+
+        for (const item of batch) {
+            if (item.type === 'SALE_RECORD') {
+                const sales = await fs.readJson(paths.sales);
+                sales.push({ ...item.data, syncedAt: new Date() });
+                await fs.writeJson(paths.sales, sales);
+                console.log(`✅ Sale for ${phone} Recorded`);
+
+            } else if (item.type === 'STOCK_UPDATE') {
+                // --- NEW SMARTER STOCK LOGIC ---
+                let stock = await fs.readJson(paths.stock);
+                const incoming = item.data;
+
+                if (incoming.action === "ADD") {
+                    const index = stock.findIndex(s => s.id === incoming.id);
+                    if (index !== -1) stock[index] = incoming; 
+                    else stock.push(incoming);
+                } 
+                else if (incoming.action === "DELETE") {
+                    stock = stock.filter(s => s.id !== incoming.id);
+                }
+                else if (Array.isArray(incoming)) {
+                    stock = incoming; // If phone sends whole list
+                }
+
+                await fs.writeJson(paths.stock, stock);
+                console.log(`📦 Stock Updated for ${phone}: ${incoming.name || 'Batch'}`);
+
+            } else if (item.type === 'DAY_ARCHIVE') {
+                const archive = await fs.readJson(paths.archive);
+                archive.push({ ...item.data, archivedAt: new Date() });
+                await fs.writeJson(paths.archive, archive);
+
+            } else if (item.type === 'DEBT_PAYMENT') {
+                await debtController.processSyncPayment(phone, item.data);
+            }
+        }
+        res.status(200).json({ success: true });
+    } catch (e) {
+        console.error("❌ Sync Error:", e);
+        res.status(500).json({ success: false });
+    }
+};
+// --- 3. Get Stock (Isolated) ---
+const getStock = async (req, res) => {
+    try {
+        const phone = req.headers['x-user-phone'];
+        const paths = getPaths(phone);
+        if (!fs.existsSync(paths.stock)) return res.json([]);
+        const stock = await fs.readJson(paths.stock);
+        res.json(stock);
+    } catch (error) {
+        res.status(500).json([]);
+    }
+};
+
+// --- 4. Get Today's Sales (Isolated) ---
+const getTodaySales = async (req, res) => {
+    try {
+        const phone = req.headers['x-user-phone'];
+        const paths = getPaths(phone);
+        if (!fs.existsSync(paths.sales)) return res.json([]);
+        
+        const sales = await fs.readJson(paths.sales);
+        res.json(sales); // Flutter will filter for "today" on its side
+    } catch (err) {
+        res.status(500).json([]);
+    }
+};
+
+// --- 5. Get Archived Sales (Isolated) ---
+const getArchivedSales = async (req, res) => {
+    try {
+        const phone = req.headers['x-user-phone'];
+        const paths = getPaths(phone);
+        if (!fs.existsSync(paths.archive)) return res.json([]);
+        
+        const archive = await fs.readJson(paths.archive);
+        res.json(archive);
+    } catch (err) {
+        res.status(500).json([]);
+    }
+};
+
+module.exports = {
+    handleSync,
+    getStock,
+    getTodaySales,
+    getArchivedSales
+};

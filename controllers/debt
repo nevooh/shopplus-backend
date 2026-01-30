@@ -1,0 +1,49 @@
+const fs = require('fs-extra');
+const path = require('path');
+
+// Helper to find the right debt file
+const getDebtPath = (phone) => {
+    const userDir = path.join(__dirname, `../data/${phone}`);
+    if (!fs.existsSync(userDir)) fs.ensureDirSync(userDir);
+    return path.join(userDir, 'debt.json');
+};
+
+// --- Automatic Sync Processor ---
+// ADDED 'phone' as the first parameter
+const processSyncPayment = async (phone, debtData) => {
+    const debtPath = getDebtPath(phone);
+    if (!fs.existsSync(debtPath)) await fs.writeJson(debtPath, []);
+    
+    let debts = await fs.readJson(debtPath);
+    const { customer, remainingBalance, status } = debtData;
+
+    if (status === "COMPLETED" || parseFloat(remainingBalance) <= 0.1) {
+        debts = debts.filter(d => d.customer !== customer);
+        console.log(`[Debt] 🗑️ DELETED: ${customer} for User ${phone}`);
+    } else {
+        const index = debts.findIndex(d => d.customer === customer);
+        const record = { ...debtData, updatedAt: new Date() };
+
+        if (index !== -1) debts[index] = record;
+        else debts.push(record);
+        console.log(`[Debt] 📝 UPDATED: ${customer} for User ${phone}`);
+    }
+
+    await fs.writeJson(debtPath, debts);
+};
+
+// --- View Active Debts ---
+const getAllDebts = async (req, res) => {
+    const phone = req.headers['x-user-phone']; // Get identity from header
+    const debtPath = getDebtPath(phone);
+
+    try {
+        if (!fs.existsSync(debtPath)) return res.json([]);
+        const debts = await fs.readJson(debtPath);
+        res.json(debts);
+    } catch (e) {
+        res.status(500).json([]);
+    }
+};
+
+module.exports = { processSyncPayment, getAllDebts };

@@ -1,0 +1,82 @@
+const express = require('express');
+const cors = require('cors');
+require('dotenv').config();
+const sequelize = require('./config/database');
+
+// 1. IMPORT MODELS
+const User = require('./models/User');
+const Subscription = require('./models/Subscription');
+const Stock = require('./models/Stock');
+const Sale = require('./models/Sale');
+const Debt = require('./models/Debt');
+const Archive = require('./models/Archive');
+
+// 2. IMPORT ROUTES
+const authRoutes = require('./routes/authRoutes');
+const syncRoutes = require('./routes/syncRoutes');
+const debtRoutes = require('./routes/debtRoutes');
+const mpesaRoutes = require('./routes/mpesaRoutes');
+
+const { tempOtps } = require('./controllers/authController');
+
+const app = express();
+const debtLedgerRoutes = require('./routes/debtLedgerRoutes');
+
+// Use /ledger as the base path to match your Flutter _baseUrl
+app.use('/ledger', debtLedgerRoutes);
+// -------- MIDDLEWARE --------
+app.use(cors());
+app.use(express.json());
+
+// -------- ROUTES --------
+app.use('/auth', authRoutes);
+app.use('/api/sync', syncRoutes);
+app.use('/debt', debtRoutes);
+app.use('/api/mpesa', mpesaRoutes);
+
+// -------- OTP CLEANUP --------
+setInterval(() => {
+  const now = Date.now();
+  Object.keys(tempOtps).forEach(phone => {
+    if (now > tempOtps[phone].expiresAt) {
+      delete tempOtps[phone];
+      console.log(`[Janitor] OTP expired: ${phone}`);
+    }
+  });
+}, 5 * 60 * 1000);
+
+// -------- DATABASE SYNC & SERVER START --------
+const PORT = process.env.PORT || 3000;
+
+async function startServer() {
+  try {
+    console.log('🔄 Cleaning up and syncing database...');
+
+    // A. Disable Foreign Key checks
+    await sequelize.query('PRAGMA foreign_keys = OFF');
+
+    /**
+     * B. SYNC STRATEGY
+     * Use { force: true } ONLY ONCE to fix the "phone must be unique" error.
+     * This deletes all current "ghost" data and creates fresh tables.
+     * After it works once, change it to { alter: true }.
+     */
+    await sequelize.sync({ alter: true });
+
+    // C. Re-enable Foreign Key checks
+    await sequelize.query('PRAGMA foreign_keys = ON');
+
+    console.log('✅ SQLite Database Fixed and Synced');
+
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`🚀 SHOPPLUS Backend running on port ${PORT}`);
+    });
+
+  } catch (err) {
+    console.error('❌ Database Sync Error:', err.message);
+    // Final fallback
+    await sequelize.sync();
+  }
+}
+
+startServer();
